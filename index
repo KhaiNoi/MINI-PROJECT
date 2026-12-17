@@ -1,0 +1,319 @@
+"""
+Mini Project 1: AI Planning Agent (Goal-based AI) -- Part C (ผลลัพธ์แบบตาราง)
+หัวข้อ 3: วางแผนทำงานที่ได้รับมอบหมายให้เสร็จทันกำหนดส่ง
+State = (Lab, Project, Quiz, Assignment) ค่า 0/1 (1 = ทำเสร็จแล้ว)
+Action = ทำงาน 1 ประเภทที่ยังเป็น 0 (cost = จำนวนวัน, ต้องเสร็จไม่เกินกำหนดส่ง)
+Search = BFS, DFS, GBFS, A* (tree search)
+
+รัน:  python planning_agent.py
+"""
+import heapq
+import itertools
+import math
+import random
+import sys
+import textwrap
+import time
+import unicodedata
+from collections import deque
+
+# ให้ตัวอักษรเส้นตาราง / ภาษาไทยแสดงได้บน Windows
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+
+INF = math.inf
+
+# ================================================================ ตั้งค่า (แก้ตัวเลขตรงนี้ได้)
+# (ชื่องาน, จำนวนวันที่ใช้, ต้องเสร็จภายในวันที่)
+TASKS = [("Lab", 6, 12), ("Project", 2, 14), ("Quiz", 1, 8), ("Assignment", 2, 17)]
+PREP = 1.0              # ตรวจสอบรายละเอียด + จัดลำดับความสำคัญ (ก่อนเริ่ม)
+FINISH = 1.5            # ตรวจสอบความเรียบร้อย 1 + ส่งงาน 0.5
+FINAL_DEADLINE = 20  # ต้องส่งงานครบภายในวันที่นี้
+SHOW_EXPANSION_ORDER = False   # True = แสดงลำดับโหนดที่ขยายของแต่ละอัลกอริทึมด้วย
+
+
+# ================================================================ Problem
+class Problem:
+    """Node = (state, g, path) โดย g = เวลาที่ใช้ไปแล้ว, path = ลำดับ index ของงานที่ทำ"""
+
+    def __init__(self, tasks, prep=PREP, finish=FINISH, final_deadline=FINAL_DEADLINE):
+        self.tasks, self.prep, self.finish, self.final_deadline = tasks, prep, finish, final_deadline
+        self.n = len(tasks)
+
+    def initial(self):
+        return ((0,) * self.n, self.prep, ())
+
+    def successors(self, node):
+        state, g, path = node
+        out = []
+        for i, (_, cost, deadline) in enumerate(self.tasks):
+            if state[i] == 0 and g + cost <= deadline:  # ตัดเส้นทางที่เลยกำหนดส่ง
+                s = list(state)
+                s[i] = 1
+                out.append((tuple(s), g + cost, path + (i,)))
+        return out
+
+    def is_goal(self, node):
+        state, g, _ = node
+        return all(state) and g + self.finish <= self.final_deadline
+
+    def h_basic(self, state):
+        """เวลาของงานที่ยังไม่เสร็จ (admissible)"""
+        return sum(self.tasks[i][1] for i in range(self.n) if state[i] == 0)
+
+    def h_deadline(self, node):
+        """เหมือน h_basic แต่เป็น INF ถ้าเรียงแบบ EDF แล้วยังเลยกำหนด (admissible)"""
+        state, g, _ = node
+        t = g
+        for i in sorted((i for i in range(self.n) if state[i] == 0), key=lambda i: self.tasks[i][2]):
+            t += self.tasks[i][1]
+            if t > self.tasks[i][2]:
+                return INF
+        return self.h_basic(state)
+
+
+# ================================================================ Search
+def search(problem, method):
+    """method: BFS | DFS | GBFS | A* | A*d  คืนค่า dict ผลลัพธ์"""
+    start = problem.initial()
+    expanded, generated, max_frontier = [], 1, 1
+    counter = itertools.count()
+    tasks = problem.tasks
+
+    def last_deadline(n):
+        return tasks[n[2][-1]][2] if n[2] else 0
+
+    def key(n):  # ลำดับความสำคัญใน frontier ของ GBFS / A*
+        if method == "GBFS":
+            return (problem.h_basic(n[0]), last_deadline(n), next(counter))
+        if method == "A*":
+            return (n[1] + problem.h_basic(n[0]), -n[1], last_deadline(n), next(counter))
+        return (n[1] + problem.h_deadline(n), -n[1], last_deadline(n), next(counter))  # A*d
+
+    if method == "BFS":
+        frontier = deque([start])
+    elif method == "DFS":
+        frontier = [start]
+    else:
+        frontier = [(key(start), start)]
+
+    found = None
+    while frontier:
+        max_frontier = max(max_frontier, len(frontier))
+        if method == "BFS":
+            node = frontier.popleft()
+        elif method == "DFS":
+            node = frontier.pop()
+        else:
+            k, node = heapq.heappop(frontier)
+            if k[0] == INF:  # เหลือแต่โหนดที่ทำไม่ทันแน่นอน
+                break
+        if problem.is_goal(node):
+            found = node
+            break
+        expanded.append(node)
+        children = problem.successors(node)
+        if method == "DFS":
+            children = reversed(children)  # ให้ขยายตามลำดับงานในลิสต์
+        for c in children:
+            generated += 1
+            if method in ("BFS", "DFS"):
+                frontier.append(c)
+            else:
+                heapq.heappush(frontier, (key(c), c))
+
+    return dict(method=method, goal=found, expanded=expanded, generated=generated,
+                max_frontier=max_frontier)
+
+
+# ================================================================ ตัวช่วยวาดตาราง
+def dw(s):
+    """ความกว้างตอนแสดงผล (สระ/วรรณยุกต์ไทยที่ซ้อนอยู่ไม่นับความกว้าง)"""
+    return sum(0 if unicodedata.category(c) in ("Mn", "Me", "Cf") else 1 for c in str(s))
+
+
+def pad(s, w, align):
+    s = str(s)
+    gap = w - dw(s)
+    if align == "r":
+        return " " * gap + s
+    if align == "c":
+        left = gap // 2
+        return " " * left + s + " " * (gap - left)
+    return s + " " * gap
+
+
+def table(headers, rows, aligns=None, title=None):
+    """วาดตารางกรอบเส้น  rows: list ของ list  (ใส่ None เพื่อขีดเส้นคั่น)"""
+    aligns = aligns or ["l"] * len(headers)
+    rows = [None if r is None else [str(c) for c in r] for r in rows]
+    widths = [max([dw(h)] + [dw(r[i]) for r in rows if r is not None]) for i, h in enumerate(headers)]
+
+    def line(l, m, r):
+        return l + m.join("─" * (w + 2) for w in widths) + r
+
+    def row(cells, al):
+        return "│" + "│".join(" " + pad(c, w, a) + " " for c, w, a in zip(cells, widths, al)) + "│"
+
+    if title:
+        print(title)
+    print(line("┌", "┬", "┐"))
+    print(row(headers, ["c"] * len(headers)))
+    print(line("├", "┼", "┤"))
+    for r in rows:
+        print(line("├", "┼", "┤") if r is None else row(r, aligns))
+    print(line("└", "┴", "┘"))
+
+
+def section(title):
+    print()
+    print("█ " + title)
+    print("━" * (dw(title) + 2))
+
+
+def num(x):
+    return f"{x:g}"
+
+
+def fmt_path(problem, node):
+    return "→".join(problem.tasks[i][0][0] for i in node[2]) if node[2] else "root"
+
+
+# ================================================================ แสดงผล
+def show_inputs(problem):
+    rows = [[name, cost, deadline] for name, cost, deadline in problem.tasks]
+    rows.append(None)
+    rows.append(["Prepare (before start)", num(problem.prep), "-"])
+    rows.append(["Verify + submit (at end)", num(problem.finish), num(problem.final_deadline)])
+    table(["Task", "Cost (days)", "Deadline (day)"], rows, ["l", "r", "r"])
+
+
+def show_plan(problem, node, title):
+    """ตารางตารางเวลาของแผนหนึ่งแผน"""
+    verify = min(1.0, problem.finish)
+    submit = problem.finish - verify
+    rows, t, step = [], problem.prep, 0
+    rows.append([step, "Prepare (check details + prioritize)", num(problem.prep), num(t), "-", "-"])
+    for i in node[2]:
+        name, cost, deadline = problem.tasks[i]
+        t += cost
+        step += 1
+        rows.append([step, f"Do {name}", num(cost), num(t), num(deadline), num(deadline - t)])
+    t += verify
+    rows.append([step + 1, "Verify", num(verify), num(t), "-", "-"])
+    t += submit
+    rows.append([step + 2, "Submit all", num(submit), num(t), num(problem.final_deadline),
+                 num(problem.final_deadline - t)])
+    rows.append(None)
+    rows.append(["", "Total cost", num(node[1] + problem.finish), "", "", ""])
+    table(["#", "Activity", "Cost", "Done on day", "Deadline", "Slack"], rows,
+          ["r", "l", "r", "r", "r", "r"], title=title)
+
+
+def show_comparison(problem, results):
+    feasible = [r for r in results if r["goal"]]
+    best = min((len(r["expanded"]) for r in feasible), default=None)
+    rows = []
+    for r in results:
+        g = r["goal"]
+        exp = f"{len(r['expanded'])}" + (" ★" if g and len(r["expanded"]) == best else "")
+        rows.append([r["method"], fmt_path(problem, g) if g else "-",
+                     num(g[1] + problem.finish) if g else "-",
+                     exp, r["generated"], r["max_frontier"]])
+    table(["Method", "Plan", "Cost (days)", "Expanded", "Generated", "Max frontier"], rows,
+          ["l", "l", "r", "r", "r", "r"])
+    print("★ = ขยายโหนดน้อยที่สุด (ค้นหาได้มีประสิทธิภาพที่สุด)")
+
+
+def show_expansion_order(problem, results):
+    rows = []
+    for r in results:
+        text = ", ".join(fmt_path(problem, e) for e in r["expanded"])
+        for k, part in enumerate(textwrap.wrap(text, 78) or ["-"]):
+            rows.append([r["method"] if k == 0 else "", part])
+        rows.append(None)
+    table(["Method", "Expansion order"], rows[:-1])
+
+
+def show_infeasible_test(problem_tight, methods):
+    rows = []
+    for m in methods:
+        r = search(problem_tight, m)
+        rows.append([m, "Plan found" if r["goal"] else "No feasible plan",
+                     len(r["expanded"]), r["generated"]])
+    table(["Method", "Result", "Expanded", "Generated"], rows, ["l", "l", "r", "r"])
+
+
+# ================================================================ ทดลองเพิ่มจำนวนงาน
+def random_instance(n, seed, loose=False):
+    """สุ่มงาน n งาน โดยสร้างกำหนดส่งจากแผนลับ 1 แผน เพื่อให้มีคำตอบอย่างน้อย 1 แผน"""
+    rnd = random.Random(seed)
+    costs = [rnd.choice([1, 1, 2, 2, 3, 5]) for _ in range(n)]
+    order = list(range(n))
+    rnd.shuffle(order)
+    t, deadlines = PREP, [0] * n
+    for i in order:
+        t += costs[i]
+        deadlines[i] = t + rnd.randint(0, 2)
+    if loose:  # กำหนดส่งหลวมมาก: ไม่มีเส้นทางถูกตัดทิ้ง
+        deadlines, t = [10 ** 6] * n, 10 ** 6
+    tasks = [(f"T{i + 1}", costs[i], deadlines[i]) for i in range(n)]
+    return Problem(tasks, final_deadline=t + FINISH + 2)
+
+
+def scale_experiment(loose=False, sizes=(4, 5, 6, 7, 8), seeds=range(5),
+                     methods=("BFS", "DFS", "GBFS", "A*", "A*d")):
+    rows = []
+    for n in sizes:
+        tot = {m: 0 for m in methods}
+        for s in seeds:
+            p = random_instance(n, s, loose)
+            for m in methods:
+                tot[m] += len(search(p, m)["expanded"])
+        rows.append([n, f"{2 ** n:,}", f"{math.factorial(n):,}"] +
+                    [f"{tot[m] / len(seeds):,.0f}" for m in methods])
+    table(["n", "2^n", "n!"] + list(methods), rows, ["r"] * (3 + len(methods)))
+    print("ค่าในตาราง = จำนวนโหนดที่ขยายเฉลี่ยจาก 5 โจทย์สุ่ม")
+
+
+# ================================================================ main
+if __name__ == "__main__":
+    problem = Problem(TASKS)
+    methods = ["BFS", "DFS", "GBFS", "A*", "A*d"]
+    results = [search(problem, m) for m in methods]
+
+    section("ข้อมูลงาน (Input)")
+    show_inputs(problem)
+
+    section("เปรียบเทียบอัลกอริทึม")
+    show_comparison(problem, results)
+
+    section("แผนที่ได้ (จัดกลุ่มตามแผนที่เหมือนกัน)")
+    groups = {}
+    for r in results:
+        if r["goal"]:
+            groups.setdefault(r["goal"][2], []).append(r)
+    if not groups:
+        print("No feasible plan (ไม่พบแผนที่ทันกำหนดส่ง)")
+    for path, rs in groups.items():
+        node = rs[0]["goal"]
+        names = ", ".join(r["method"] for r in rs)
+        show_plan(problem, node, f"แผน {fmt_path(problem, node)}   (ได้จาก: {names})")
+        print()
+
+    if SHOW_EXPANSION_ORDER:
+        section("ลำดับโหนดที่ขยาย")
+        show_expansion_order(problem, results)
+
+    section("ทดสอบกรณีไม่มีคำตอบ: Project ต้องส่งภายในวันที่ 8")
+    tight = Problem([(n, c, 8 if n == "Project" else d) for n, c, d in TASKS])
+    show_infeasible_test(tight, methods)
+
+    t0 = time.time()
+    section("ทดลองเพิ่มจำนวนงาน: กำหนดส่งตึง")
+    scale_experiment()
+    section("ทดลองเพิ่มจำนวนงาน: กำหนดส่งหลวมมาก (ไม่มีเส้นทางถูกตัด)")
+    scale_experiment(loose=True)
+    print(f"\n(การทดลองใช้เวลา {time.time() - t0:.1f} วินาที)")
